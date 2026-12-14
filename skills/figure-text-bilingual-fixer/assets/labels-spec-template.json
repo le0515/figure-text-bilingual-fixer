@@ -1,0 +1,45 @@
+{
+  "case_id": "G04_TEMPLATE",
+  "edit_mode": "model_composite",
+  "requested_language_mode": "bilingual",
+  "composite_report": "composite-report.json",
+  "font_file": "AUTO_CJK",
+  "dpi": 120,
+  "max_px": 24,
+  "min_px": 14,
+  "not_in_figure_terms": [],
+  "labels": [
+    {
+      "label_id": "LBL01",
+      "original_text": "MAPs",
+      "expected_text": "MMPs",
+      "shared_label_reason": "Scientific abbreviation shared in both English and Chinese",
+      "box": [48, 90, 297, 179],
+      "verified_in_figure": false
+    },
+    {
+      "label_id": "LBL02",
+      "original_text": "Feature extraction",
+      "expected_text": "特征提取",
+      "display_text": "特征提取\nFeature extraction",
+      "box": [398, 90, 647, 179],
+      "verified_in_figure": false
+    },
+    {
+      "label_id": "LBL03",
+      "original_text": "Guage (mV)",
+      "expected_text": "仪表 (mV)",
+      "approved_secondary": "Gauge (mV)",
+      "display_text": "仪表 (mV)\nGauge (mV)",
+      "box": [748, 90, 997, 179],
+      "verified_in_figure": false
+    }
+  ],
+  "protected_boxes": [
+    [318, 124, 378, 144],
+    [668, 124, 728, 144]
+  ],
+  "non_target_graphics_preserved": false,
+  "font_rules_followed": false,
+  "contract_fields": {}
+}

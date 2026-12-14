@@ -1,0 +1,12 @@
+{
+  "terms": [
+    {
+      "source": "MAPs",
+      "target": "MMPs"
+    },
+    {
+      "source": "Feature Extraction",
+      "target": "特征提取"
+    }
+  ]
+}
