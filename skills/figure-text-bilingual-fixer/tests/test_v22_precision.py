@@ -211,11 +211,13 @@ class TestV22Precision(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             lc = json.loads((out / "labels_check.json").read_text(encoding="utf-8"))
             self.assertFalse(lc["language_version_only_verified"])
-            self.assertTrue(any("unrequested_language_variant_files_in_output" in w for w in lc["warnings"]))
+            self.assertTrue(any("unrequested_language_variant_files_in_output" in e for e in lc["errors"]))
+            res_bad = json.loads((out / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_bad["status"], "partial")
 
             (out / "figure_zh.png").unlink()
             subprocess.run(
-                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out)],
+                [sys.executable, "-B", str(ENGINE), "build", "--spec", str(sp), "--case", str(inp / "case.json"), "--input", str(inp), "--work", str(work), "--output", str(out), "--strict"],
                 check=True, capture_output=True, text=True,
             )
             lc2 = json.loads((out / "labels_check.json").read_text(encoding="utf-8"))

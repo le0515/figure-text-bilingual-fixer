@@ -48,6 +48,17 @@ _SUB_MAP = {
 }
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _EN_DISALLOWED_CJK_RE = re.compile(r"[\u3400-\u9fff\u3001-\u303f\uff01-\uff0f\uff1a-\uff20]")
+_ZH_ALLOWED_LATIN_LOWER = {
+    "mm", "cm", "dm", "km", "nm", "um", "pm", "fm", "mg", "kg", "ug", "ng", "pg",
+    "ml", "ul", "nl", "dl", "mol", "mmol", "umol", "nmol", "min", "sec", "hr", "hrs",
+    "ppm", "ppb", "ppt", "hz", "khz", "mhz", "ghz", "pa", "kpa", "mpa", "gpa",
+    "ev", "kev", "mev", "gev", "kda", "mw", "kw", "mv", "kv", "ma", "ua", "na", "pa",
+    "ph", "pka", "pkb", "vs", "max", "avg", "std", "var", "cov", "corr", "log", "ln",
+    "exp", "sin", "cos", "tan", "lim", "mod", "det", "dim", "rank", "norm", "argmin", "argmax",
+    "deg", "rad", "rpm", "fps", "dpi", "rgb", "cmyk", "hsv", "lab", "pdf", "png", "svg", "eps", "tif", "tiff",
+    "conv", "relu", "gelu", "silu", "softmax", "sigmoid", "tanh", "adam", "sgd", "rmse", "mae", "mse", "auc", "roc",
+}
+_ZH_ENGLISH_WORD_RE = re.compile(r"(?<![A-Za-z])[A-Za-z][a-z]{2,}(?![A-Za-z])")
 _NO_LINE_START = set("。，、；：！？）】》〉」』％%),.;:!?")
 _FONT_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
 _CMAP_CACHE: dict[tuple[str, int], set[int] | None] = {}
@@ -563,7 +574,7 @@ def layout(draw, font, text: str, width: float, measure_fn=None) -> str:
     return rendered
 
 
-def check_language(job: dict[str, Any], mode: str | None) -> None:
+def check_language(job: dict[str, Any], mode: str | None, allowed_latin: set[str] | None = None) -> None:
     target = job.get("expected_text", "")
     actual = job.get("display_text", target)
     if not isinstance(target, str) or not isinstance(actual, str):
@@ -583,6 +594,20 @@ def check_language(job: dict[str, Any], mode: str | None) -> None:
             reason = job.get("shared_label_reason")
             if not isinstance(reason, str) or not reason.strip():
                 raise ValueError("monolingual_purity_violation: unexpected CJK character or fullwidth punctuation in English-only label")
+        if mode == "zh":
+            reason = job.get("shared_label_reason")
+            is_keep = job.get("action") == "keep"
+            if (not is_keep or allowed_latin is not None) and (not isinstance(reason, str) or not reason.strip()):
+                allow_low = {w.lower() for w in (allowed_latin or set())} | _ZH_ALLOWED_LATIN_LOWER
+                bad_words = [
+                    w for w in _ZH_ENGLISH_WORD_RE.findall(actual)
+                    if w.lower() not in allow_low
+                ]
+                if bad_words:
+                    raise ValueError(
+                        f"monolingual_purity_violation: unexpected English word(s) {bad_words[:5]} in Chinese-only label "
+                        "(authorize via terms.json keep_terms or shared_label_reason if intentional)"
+                    )
         return
     if actual == target:
         reason = job.get("shared_label_reason")
@@ -995,9 +1020,73 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
     raise ValueError("text does not fit minimum size; adjust region or explicitly approved breaks")
 
 
-def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = None, rules: dict[str, Any] | None = None) -> dict[str, Any]:
+def _collect_allowed_latin_from_terms_file(terms_path: Path | None) -> set[str]:
+    """Collect authorized Latin tokens from keep_terms + target/zh glossary entries so typeset & build share one list."""
+    out: set[str] = set()
+    if not terms_path or not terms_path.is_file():
+        return out
+    try:
+        obj = read_json_strict(terms_path)
+    except Exception:
+        return out
+    keep_keys = (
+        "keep_english", "keep_terms", "preserve_terms", "do_not_translate",
+        "unchanged_terms", "keep_as_is", "preserved_abbreviations", "shared_symbols", "keep",
+    )
+    target_keys = ("target", "target_text", "target_label", "expected_text", "replacement", "translated", "new", "to", "to_text", "after", "correct", "corrected", "dst", "zh", "chinese", "zh_text", "chinese_text")
+
+    def _harvest_str(s: Any) -> None:
+        if isinstance(s, str) and s.strip():
+            out.update(re.findall(r"[A-Za-z][A-Za-z0-9_-]*", s))
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for it in node:
+                if isinstance(it, dict):
+                    for tk in target_keys:
+                        _harvest_str(it.get(tk))
+                    if it.get("keep") or it.get("preserve"):
+                        _harvest_str(it.get("source") or it.get("en"))
+                elif isinstance(it, str):
+                    _harvest_str(it)
+        elif isinstance(node, dict):
+            for kk in keep_keys:
+                kv = node.get(kk)
+                if isinstance(kv, list):
+                    for it in kv:
+                        if isinstance(it, str):
+                            _harvest_str(it)
+                        elif isinstance(it, dict):
+                            _harvest_str(it.get("term") or it.get("text") or it.get("symbol") or it.get("en") or it.get("source"))
+            for k, v in node.items():
+                if k in keep_keys:
+                    continue
+                if isinstance(v, (list, dict)):
+                    _walk(v)
+                elif isinstance(v, str) and str(k).strip().lower() not in {"case_id", "topic_id", "version", "title", "description", "notes", "language", "target_language", "source_language"}:
+                    _harvest_str(v)
+
+    _walk(obj)
+    return out
+
+
+def compose(
+    src: Path,
+    spec: dict[str, Any],
+    dest: Path,
+    clean: Path | None = None,
+    rules: dict[str, Any] | None = None,
+    terms_path: Path | None = None,
+) -> dict[str, Any]:
     Image, _, _, ImageFilter, _, ImageOps, ImageStat = _import_pil()
     rules = rules or {}
+    allowed_latin: set[str] = set()
+    for tok in (spec.get("allowed_latin_terms") or []):
+        if isinstance(tok, str):
+            allowed_latin.update(re.findall(r"[A-Za-z][A-Za-z0-9_-]*", tok))
+    # Auto-discover companion terms.json next to source image (or explicit --terms) so typeset shares build's allowlist
+    cand_terms = terms_path or (src.parent / "terms.json" if (src.parent / "terms.json").is_file() else (Path("/input/terms.json") if Path("/input/terms.json").is_file() else None))
+    allowed_latin |= _collect_allowed_latin_from_terms_file(cand_terms)
     if src.resolve() == dest.resolve() or (clean and clean.resolve() == dest.resolve()):
         raise ValueError("do not overwrite sources")
     with Image.open(src) as im:
@@ -1029,6 +1118,21 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
         if any(overlap(box, v) for v in boxes + eff_spec.get("protected_boxes", [])):
             raise ValueError(f"{key}: protected or overlapping region")
         boxes.append(box)
+        check_language(job, eff_spec.get("requested_language_mode"), allowed_latin=allowed_latin or None)
+        if job.get("action") == "keep":
+            record.append(
+                dict(
+                    label_id=key,
+                    box=box,
+                    display_text=job.get("display_text", job["expected_text"]),
+                    erase_box=None,
+                    dark_ink_threshold=None,
+                    expected_text=job["expected_text"],
+                    action="keep",
+                    pixels_changed=0,
+                )
+            )
+            continue
         auto_bg_hex: str | None = None
         auto_bg_spread = 0.0
         if layer:
@@ -1064,7 +1168,6 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
                 replacement = replacement.point([max(0, min(255, v + off)) for off in shifts for v in range(256)])
                 mask = ink.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(0.9))
             patch.paste(replacement, (el - x, et - y), mask)
-        check_language(job, eff_spec.get("requested_language_mode"))
         sized = job if job.get("action") == "delete" else fit_limits(job, eff_spec, rules)
         rot = int(job.get("rotation", 0)) % 360
         if rot not in (0, 90, 180, 270):
@@ -1154,6 +1257,280 @@ def _mean_abs_error(mask_im, roi_mask=None) -> float:
     if total <= 0:
         return 0.0
     return sum(i * c for i, c in enumerate(hist)) / float(total)
+
+
+def _shift_image_clamped(im, dx: int, dy: int):
+    """Shift image so pixel at (x - dx, y - dy) moves to (x, y), clamping edges (no wraparound)."""
+    if dx == 0 and dy == 0:
+        return im
+    Image, _, _, _, _, _, _ = _import_pil()
+    w, h = im.size
+    out = Image.new(im.mode, (w, h))
+    # Source rect inside im that lands inside [0..w, 0..h] after shifting by (+dx, +dy)
+    sx0 = max(0, -dx)
+    sy0 = max(0, -dy)
+    sx1 = min(w, w - dx)
+    sy1 = min(h, h - dy)
+    if sx0 >= sx1 or sy0 >= sy1:
+        return im.copy()
+    dx0 = max(0, dx)
+    dy0 = max(0, dy)
+    sub = im.crop((sx0, sy0, sx1, sy1))
+    out.paste(sub, (dx0, dy0))
+    # Edge-clamp uncovered strips cleanly
+    if dx0 > 0:
+        strip = out.crop((dx0, dy0, dx0 + 1, dy0 + (sy1 - sy0))).resize((dx0, sy1 - sy0))
+        out.paste(strip, (0, dy0))
+    rx = dx0 + (sx1 - sx0)
+    if rx < w:
+        strip = out.crop((rx - 1, dy0, rx, dy0 + (sy1 - sy0))).resize((w - rx, sy1 - sy0))
+        out.paste(strip, (rx, dy0))
+    if dy0 > 0:
+        strip = out.crop((0, dy0, w, dy0 + 1)).resize((w, dy0))
+        out.paste(strip, (0, 0))
+    by = dy0 + (sy1 - sy0)
+    if by < h:
+        strip = out.crop((0, by - 1, w, by)).resize((w, h - by))
+        out.paste(strip, (0, by))
+    return out
+
+
+def _estimate_global_shift(
+    orig_rgba,
+    ed_rgba,
+    max_shift: int = 14,
+    exclude_boxes: list[list[int]] | None = None,
+) -> tuple[int, int, float, float]:
+    """Coarse-to-fine pure-Pillow (dx, dy) translation registration minimizing L1 error on untouched regions."""
+    Image, ImageChops, ImageDraw, _, _, _, _ = _import_pil()
+    w, h = orig_rgba.size
+    if w < 48 or h < 48 or max_shift <= 0:
+        return 0, 0, 0.0, 0.0
+    g_orig = orig_rgba.convert("L")
+    g_ed = ed_rgba.convert("L")
+    valid_mask_full = None
+    if exclude_boxes:
+        valid_mask_full = Image.new("L", (w, h), 255)
+        md = ImageDraw.Draw(valid_mask_full)
+        for bx0, by0, bx1, by1 in exclude_boxes:
+            md.rectangle([max(0, bx0 - 4), max(0, by0 - 4), min(w - 1, bx1 + 4), min(h - 1, by1 + 4)], fill=0)
+
+    max_dim = max(w, h)
+    # Downsample factor for fast coarse search (target <= 320px)
+    scale = max(1, int(round(max_dim / 320.0)))
+    resamp = getattr(Image, "Resampling", Image).BILINEAR
+    if scale > 1:
+        cw, ch = max(32, w // scale), max(32, h // scale)
+        co = g_orig.resize((cw, ch), resample=resamp)
+        ce = g_ed.resize((cw, ch), resample=resamp)
+        cmask = valid_mask_full.resize((cw, ch), resample=getattr(Image, "Resampling", Image).NEAREST) if valid_mask_full else None
+    else:
+        cw, ch = w, h
+        co, ce, cmask = g_orig, g_ed, valid_mask_full
+
+    c_lim = max(1, min(max_shift // scale + 1, cw // 8, ch // 8))
+    margin = c_lim + 2
+
+    def _sad_at(im_a, im_b, dx: int, dy: int, m: int, msk=None) -> float:
+        aw, ah = im_a.size
+        crop_a = im_a.crop((m, m, aw - m, ah - m))
+        crop_b = im_b.crop((m - dx, m - dy, aw - m - dx, ah - m - dy))
+        diff = ImageChops.difference(crop_a, crop_b)
+        if msk is not None:
+            return _mean_abs_error(diff, msk.crop((m, m, aw - m, ah - m)))
+        return _mean_abs_error(diff)
+
+    base_c = _sad_at(co, ce, 0, 0, margin, cmask)
+    if base_c < 0.2:
+        return 0, 0, round(base_c, 3), round(base_c, 3)
+    best_cx, best_cy, best_c = 0, 0, base_c
+    for dy in range(-c_lim, c_lim + 1):
+        for dx in range(-c_lim, c_lim + 1):
+            if dx == 0 and dy == 0:
+                continue
+            sc = _sad_at(co, ce, dx, dy, margin, cmask)
+            if sc < best_c:
+                best_c = sc
+                best_cx, best_cy = dx, dy
+
+    # Fine search around (best_cx * scale, best_cy * scale) at full/half resolution
+    f_scale = 2 if max_dim > 1400 else 1
+    if f_scale > 1:
+        fw, fh = max(48, w // f_scale), max(48, h // f_scale)
+        fo = g_orig.resize((fw, fh), resample=resamp)
+        fe = g_ed.resize((fw, fh), resample=resamp)
+        fmask = valid_mask_full.resize((fw, fh), resample=getattr(Image, "Resampling", Image).NEAREST) if valid_mask_full else None
+    else:
+        fw, fh = w, h
+        fo, fe, fmask = g_orig, g_ed, valid_mask_full
+
+    est_fx = int(round(best_cx * scale / float(f_scale)))
+    est_fy = int(round(best_cy * scale / float(f_scale)))
+    f_rad = max(2, int(math.ceil(scale / float(f_scale))) + 1)
+    f_lim = min(max_shift // f_scale + 1, fw // 8, fh // 8)
+    f_margin = f_lim + 2
+    base_f = _sad_at(fo, fe, 0, 0, f_margin, fmask)
+    if base_f < 0.2:
+        return 0, 0, round(base_f, 3), round(base_f, 3)
+    best_fx, best_fy, best_f = 0, 0, base_f
+
+    cands = {(0, 0)}
+    for dy in range(est_fy - f_rad, est_fy + f_rad + 1):
+        for dx in range(est_fx - f_rad, est_fx + f_rad + 1):
+            if abs(dx) <= f_lim and abs(dy) <= f_lim:
+                cands.add((dx, dy))
+    for dx, dy in cands:
+        if dx == 0 and dy == 0:
+            continue
+        sc = _sad_at(fo, fe, dx, dy, f_margin, fmask)
+        if sc < best_f:
+            best_f = sc
+            best_fx, best_fy = dx, dy
+
+    # Only accept a non-zero shift when it substantially reduces global L1 error (>=15% and >=0.5 gray levels)
+    if (best_fx != 0 or best_fy != 0) and best_f <= base_f * 0.85 and (base_f - best_f) >= 0.5:
+        final_dx = max(-max_shift, min(max_shift, best_fx * f_scale))
+        final_dy = max(-max_shift, min(max_shift, best_fy * f_scale))
+        if f_scale > 1:
+            n_margin = min(max_shift + 4, w // 8, h // 8)
+            base_n = _sad_at(g_orig, g_ed, 0, 0, n_margin, valid_mask_full)
+            best_nx, best_ny, best_n = final_dx, final_dy, _sad_at(g_orig, g_ed, final_dx, final_dy, n_margin, valid_mask_full)
+            for dy in range(final_dy - 1, final_dy + 2):
+                for dx in range(final_dx - 1, final_dx + 2):
+                    if abs(dx) <= max_shift and abs(dy) <= max_shift:
+                        sc = _sad_at(g_orig, g_ed, dx, dy, n_margin, valid_mask_full)
+                        if sc < best_n:
+                            best_n = sc
+                            best_nx, best_ny = dx, dy
+            if best_n <= base_n * 0.85 and (base_n - best_n) >= 0.5:
+                return best_nx, best_ny, round(base_n, 3), round(best_n, 3)
+            return 0, 0, round(base_n, 3), round(base_n, 3)
+        return final_dx, final_dy, round(base_f, 3), round(best_f, 3)
+    return 0, 0, round(base_f, 3), round(base_f, 3)
+
+
+def aligned_region_mae(orig_rgba, final_rgba, box: list[int], max_shift: int = 16) -> tuple[float, tuple[int, int]]:
+    """Compute shift-compensated minimum MAE of a protected region across (dx, dy) in [-max_shift, +max_shift]."""
+    Image, ImageChops, _, _, _, _, _ = _import_pil()
+    w, h = orig_rgba.size
+    x0, y0, x1, y1 = box
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        return 0.0, (0, 0)
+    bw, bh = x1 - x0, y1 - y0
+    ref = orig_rgba.crop((x0, y0, x1, y1)).convert("RGB")
+    fin_rgb = final_rgba.convert("RGB")
+    best_mae = _mean_abs_error(_max_diff_channel(ref, fin_rgb.crop((x0, y0, x1, y1))))
+    best_shift = (0, 0)
+    if best_mae <= 2.0 or max_shift <= 0:
+        return round(best_mae, 4), best_shift
+    # Coarse search (step 2) then 1px refinement
+    step = 2 if max_shift >= 6 else 1
+    for dy in range(-max_shift, max_shift + 1, step):
+        ny0, ny1 = y0 + dy, y1 + dy
+        if ny0 < 0 or ny1 > h:
+            continue
+        for dx in range(-max_shift, max_shift + 1, step):
+            nx0, nx1 = x0 + dx, x1 + dx
+            if nx0 < 0 or nx1 > w or (dx == 0 and dy == 0):
+                continue
+            cand = fin_rgb.crop((nx0, ny0, nx1, ny1))
+            m = _mean_abs_error(_max_diff_channel(ref, cand))
+            if m < best_mae:
+                best_mae = m
+                best_shift = (dx, dy)
+    if step > 1:
+        bx, by = best_shift
+        for dy in range(by - 1, by + 2):
+            ny0, ny1 = y0 + dy, y1 + dy
+            if ny0 < 0 or ny1 > h:
+                continue
+            for dx in range(bx - 1, bx + 2):
+                nx0, nx1 = x0 + dx, x1 + dx
+                if nx0 < 0 or nx1 > w:
+                    continue
+                cand = fin_rgb.crop((nx0, ny0, nx1, ny1))
+                m = _mean_abs_error(_max_diff_channel(ref, cand))
+                if m < best_mae:
+                    best_mae = m
+                    best_shift = (dx, dy)
+    return round(best_mae, 4), best_shift
+
+
+def protected_foreground_retention(orig_rgba, final_rgba, box: list[int], shift: tuple[int, int] = (0, 0), fg_delta: int = 40) -> tuple[int, int, float]:
+    """Measure how much distinct foreground stroke/ink (|pixel - bg_median| >= fg_delta) survives inside a
+    protected box after shift alignment. Catches vanished thin 2px arrows even when large white padding dilutes MAE."""
+    w, h = orig_rgba.size
+    x0, y0, x1, y1 = box
+    dx, dy = shift
+    nx0, ny0, nx1, ny1 = x0 + dx, y0 + dy, x1 + dx, y1 + dy
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h) or not (0 <= nx0 < nx1 <= w and 0 <= ny0 < ny1 <= h):
+        return 0, 0, 1.0
+    ref_g = orig_rgba.crop((x0, y0, x1, y1)).convert("L")
+    fin_g = final_rgba.crop((nx0, ny0, nx1, ny1)).convert("L")
+    bg_o = int(round(_hist_median(ref_g.histogram())))
+    bg_f = int(round(_hist_median(fin_g.histogram())))
+    orig_fg = sum(c for v, c in enumerate(ref_g.histogram()) if abs(v - bg_o) >= fg_delta)
+    if orig_fg < 25:
+        return orig_fg, orig_fg, 1.0
+    fin_fg = sum(c for v, c in enumerate(fin_g.histogram()) if abs(v - bg_f) >= fg_delta)
+    return orig_fg, fin_fg, round(fin_fg / float(orig_fg), 4)
+
+
+def _clip_box_from_protected(box: list[int], prot_boxes: list[list[int]], min_area: int = 64) -> list[int] | None:
+    """Trim only the encroaching edge(s) of a detected edit box against protected_boxes instead of dropping it."""
+    cur = list(box)
+    for pb in prot_boxes:
+        if not overlap(cur, pb):
+            continue
+        x0, y0, x1, y1 = cur
+        px0, py0, px1, py1 = pb
+        # Generate up to 4 axis-aligned non-overlapping candidate trims; keep the largest valid remainder
+        cands = []
+        if px0 > x0:
+            cands.append([x0, y0, px0, y1])
+        if px1 < x1:
+            cands.append([px1, y0, x1, y1])
+        if py0 > y0:
+            cands.append([x0, y0, x1, py0])
+        if py1 < y1:
+            cands.append([x0, py1, x1, y1])
+        valid = [c for c in cands if c[2] > c[0] + 3 and c[3] > c[1] + 3 and (c[2] - c[0]) * (c[3] - c[1]) >= min_area]
+        if not valid:
+            return None
+        cur = max(valid, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]))
+    if any(overlap(cur, pb) for pb in prot_boxes):
+        return None
+    return cur
+
+
+def _union_interior_feather_mask(width: int, height: int, boxes: list[list[int]], feather_px: int):
+    """Build an exact pixel-union alpha mask strictly inside the union of `boxes` (never a bounding-box hull).
+
+    Pixels outside `union(boxes)` are mathematically 0 (empty corners of overlapping/L-shaped boxes are never
+    touched), shared interiors of overlapping boxes stay 255 without crease/double-blending, and the outer union
+    boundary tapers smoothly inward over `feather_px` pixels.
+    """
+    Image, ImageChops, ImageDraw, ImageFilter, _, _, _ = _import_pil()
+    union_bin = Image.new("L", (width, height), 0)
+    udraw = ImageDraw.Draw(union_bin)
+    for x, y, r, t in boxes:
+        udraw.rectangle([x, y, r - 1, t - 1], fill=255)
+    min_side = min((min(r - x, t - y) for x, y, r, t in boxes), default=0)
+    f = max(0, min(int(feather_px), min_side // 4))
+    if f <= 0:
+        return union_bin
+    # Iteratively erode union_bin inward by 1px per step (strictly 0 outside union_bin)
+    step_val = max(1, round(255 / float(f + 1)))
+    rem_val = max(0, 255 - step_val * f)
+    acc = union_bin.point(lambda v: step_val if v > 0 else 0)
+    cur = union_bin
+    for step_idx in range(1, f + 1):
+        cur = cur.filter(ImageFilter.MinFilter(3))
+        w_val = rem_val if step_idx == f else step_val
+        if w_val > 0:
+            acc = ImageChops.add(acc, cur.point(lambda v, wv=w_val: wv if v > 0 else 0))
+    # Guarantee mathematically 0 outside exact union_bin
+    return ImageChops.darker(acc, union_bin)
 
 
 def detect_changed_boxes(
@@ -1247,9 +1624,14 @@ def detect_changed_boxes(
             out.append(cur)
         boxes = out
 
-    # Drop any merged box that accidentally hits a protected box
+    # Clip any detected box that grazes a protected box instead of silently dropping the entire edit
     if protected_boxes:
-        boxes = [b for b in boxes if not any(overlap(b, pb) for pb in protected_boxes)]
+        clipped: list[list[int]] = []
+        for b in boxes:
+            cb = _clip_box_from_protected(b, protected_boxes, min_area=min_area)
+            if cb is not None:
+                clipped.append(cb)
+        boxes = clipped
     # Keep largest regions if noisy background triggered excess tiny fragments
     if len(boxes) > max_boxes:
         boxes.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
@@ -1291,12 +1673,14 @@ def feather_composite(
     tone_match: bool = False,
     auto_boxes: bool = False,
     diff_threshold: int = 32,
+    align_shift: bool = True,
 ) -> dict[str, Any]:
-    """Auto-register an AI image-model edit and feather-composite ONLY authorized boxes onto original.png.
+    """Auto-register (resize + global/local shift alignment) an AI image-model edit and feather-composite
+    ONLY authorized boxes onto original.png.
 
     Mathematically guarantees outside_changed_pixels == 0 and protected_mae == 0.0.
     """
-    Image, _, ImageDraw, _, _, _, ImageStat = _import_pil()
+    Image, ImageChops, ImageDraw, _, _, _, ImageStat = _import_pil()
     if source.resolve() == dest.resolve() or edited.resolve() == dest.resolve():
         raise ValueError("do not overwrite source or raw edited image")
     with Image.open(source) as im_s:
@@ -1314,6 +1698,13 @@ def feather_composite(
         ed = ed.resize(orig.size, resample=resamp)
         registered = True
 
+    global_dx, global_dy = 0, 0
+    if align_shift:
+        global_dx, global_dy, _, _ = _estimate_global_shift(orig, ed, max_shift=14, exclude_boxes=boxes or None)
+        if global_dx != 0 or global_dy != 0:
+            ed = _shift_image_clamped(ed, global_dx, global_dy)
+            registered = True
+
     prot = list(protected_boxes or [])
     w, h = orig.size
     use_boxes = [list(b) for b in (boxes or [])]
@@ -1326,14 +1717,14 @@ def feather_composite(
     if not use_boxes:
         raise ValueError("no edit boxes supplied or detected for feather_composite")
 
-    for i, b in enumerate(use_boxes):
+    for b in use_boxes:
         x, y, r, t = b
         if not all(isinstance(v, int) for v in b) or not (0 <= x < r <= w and 0 <= y < t <= h):
             raise ValueError(f"invalid composite box: {b}")
         if any(overlap(b, p) for p in prot):
             raise ValueError(f"composite box {b} overlaps protected region")
 
-    # Pre-composite drift diagnostics
+    # Pre-composite drift diagnostics strictly outside the exact pixel union of original `use_boxes`
     raw_diff = _max_diff_channel(orig, ed)
     raw_changed = sum(raw_diff.histogram()[1:])
     outside_roi = Image.new("L", (w, h), 255)
@@ -1351,13 +1742,47 @@ def feather_composite(
             pdraw.rectangle([x, y, r - 1, t - 1], fill=255)
         prot_mae_before = round(_mean_abs_error(raw_diff, prot_roi), 4)
 
-    # Zero-drift back-composite strictly inside authorized boxes
-    canvas = orig.copy()
+    # Prepare aligned/tone-matched patches on a full-size layer, then apply ONE exact pixel-union feathered mask
+    # (zero unauthorized empty-corner fill on overlapping/L-shaped boxes, zero internal overlap crease!)
+    ed_prepared = ed.copy()
+    local_shifts: list[list[int]] = []
+    ed_rgb_full = ed.convert("RGB")
+    orig_rgb_full = orig.convert("RGB")
     for x, y, r, t in use_boxes:
-        patch = ed.crop((x, y, r, t))
+        bw, bh = r - x, t - y
+        lx, ly = 0, 0
+        if align_shift and bw >= 24 and bh >= 24:
+            # Test +-3px local micro-shift on a 4px EXTERIOR surround ring (strictly OUTSIDE the edited box)
+            # so local tint/ink inside the edited box can never fool alignment.
+            ext = 4
+            ring_pad = 3
+            ox0, oy0, ox1, oy1 = x - ext, y - ext, r + ext, t + ext
+            if ox0 >= ring_pad and oy0 >= ring_pad and ox1 + ring_pad <= w and oy1 + ring_pad <= h:
+                ow, oh = ox1 - ox0, oy1 - oy0
+                ext_ring = Image.new("L", (ow, oh), 255)
+                ImageDraw.Draw(ext_ring).rectangle([ext, ext, ow - ext - 1, oh - ext - 1], fill=0)
+                o_ext_g = orig_rgb_full.crop((ox0, oy0, ox1, oy1)).convert("L")
+                e0_ext_g = ed_rgb_full.crop((ox0, oy0, ox1, oy1)).convert("L")
+                o_stat = ImageStat.Stat(o_ext_g, ext_ring)
+                base_ring = _mean_abs_error(ImageChops.difference(o_ext_g, e0_ext_g), ext_ring)
+                if o_stat.stddev[0] >= 6.0 and base_ring >= 3.0:
+                    best_r = base_ring
+                    best_xy = (0, 0)
+                    for dy in range(-ring_pad, ring_pad + 1):
+                        for dx in range(-ring_pad, ring_pad + 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            ec_g = ed_rgb_full.crop((ox0 - dx, oy0 - dy, ox1 - dx, oy1 - dy)).convert("L")
+                            sc = _mean_abs_error(ImageChops.difference(o_ext_g, ec_g), ext_ring)
+                            if sc < best_r:
+                                best_r = sc
+                                best_xy = (dx, dy)
+                    if best_xy != (0, 0) and best_r <= base_ring * 0.75 and (base_ring - best_r) >= 2.0:
+                        lx, ly = best_xy
+        local_shifts.append([lx, ly])
+        patch = ed.crop((x - lx, y - ly, r - lx, t - ly))
         if tone_match:
             # Sample 2px border ring inside box using robust median (immune to dark strokes/borders)
-            bw, bh = r - x, t - y
             if bw >= 8 and bh >= 8:
                 ring = Image.new("L", (bw, bh), 255)
                 ImageDraw.Draw(ring).rectangle([2, 2, bw - 3, bh - 3], fill=0)
@@ -1371,8 +1796,10 @@ def feather_composite(
                 shifts.append(0)
                 if any(shifts):
                     patch = patch.point([max(0, min(255, v + off)) for off in shifts for v in range(256)])
-        fmask = _interior_feather_mask(r - x, t - y, feather_px)
-        canvas.paste(patch, (x, y), fmask)
+        ed_prepared.paste(patch, (x, y))
+
+    union_mask = _union_interior_feather_mask(w, h, use_boxes, feather_px)
+    canvas = Image.composite(ed_prepared, orig, union_mask)
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     save_dpi = src_dpi if isinstance(src_dpi, tuple) else None
@@ -1411,6 +1838,8 @@ def feather_composite(
         "original_size": [w, h],
         "edited_raw_size": raw_size,
         "registered": registered,
+        "global_shift": [global_dx, global_dy],
+        "per_box_local_shifts": local_shifts,
         "auto_detected_boxes": auto_detected,
         "feather_px": int(feather_px),
         "tone_match": bool(tone_match),
@@ -1437,8 +1866,10 @@ def render_audit_sheet(
     boxes: list[list[int]],
     dest: Path,
     labels: list[dict[str, Any]] | None = None,
+    emit_tiles_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Render a Before | After | Diff(x6) visual inspection sheet + 2x zoomed crops of each edited box."""
+    """Render a Before | After | Diff(x6) visual inspection sheet + 3x zoomed box crops,
+    or automatic 2x2 / 3x2 high-resolution quadrant tiles when boxes are empty (model_full_canvas)."""
     Image, _, ImageDraw, _, ImageFont, _, _ = _import_pil()
     with Image.open(source) as im_s:
         orig = im_s.convert("RGB")
@@ -1459,8 +1890,8 @@ def render_audit_sheet(
     for b in boxes:
         d_draw.rectangle([b[0], b[1], b[2] - 1, b[3] - 1], outline=(50, 230, 120), width=max(1, w // 400))
 
-    # Top row: 3 thumbnails side-by-side (each max 440px wide)
-    panel_w = min(440, max(200, w))
+    # Top row: 3 thumbnails side-by-side (each max 480px wide)
+    panel_w = min(480, max(220, w))
     scale = panel_w / float(w)
     panel_h = max(80, int(round(h * scale)))
     resamp = getattr(Image, "Resampling", Image).LANCZOS
@@ -1473,21 +1904,58 @@ def render_audit_sheet(
     header_h = 22
     sheet_w = panel_w * 3 + pad * 4
 
-    # Prepare zoomed crops (up to 20 boxes, 2 per row)
     crop_items = []
+    tile_files: list[str] = []
     label_list = labels or []
-    for idx, b in enumerate(boxes[:20]):
-        x0, y0, x1, y1 = b
-        m = 10
-        cx0, cy0, cx1, cy1 = max(0, x0 - m), max(0, y0 - m), min(w, x1 + m), min(h, y1 + m)
-        c_orig = orig.crop((cx0, cy0, cx1, cy1))
-        c_new = final_cmp.crop((cx0, cy0, cx1, cy1))
-        cw, ch = c_orig.size
-        max_cw = (sheet_w - pad * 5) // 4
-        zoom = min(2.5, max_cw / float(max(1, cw)), 160.0 / float(max(1, ch)))
-        zw, zh = max(40, int(round(cw * zoom))), max(24, int(round(ch * zoom)))
-        tag = label_list[idx].get("label_id", f"BOX{idx + 1:02d}") if idx < len(label_list) else f"BOX{idx + 1:02d}"
-        crop_items.append((f"{tag} {b}", c_orig.resize((zw, zh), resample=resamp), c_new.resize((zw, zh), resample=resamp)))
+    tiles_mode = len(boxes) == 0
+
+    if not tiles_mode:
+        # Prepare zoomed crops (up to 24 boxes, 2 per row, up to 3.0x zoom and 260px tall for crisp symbols/formulas)
+        for idx, b in enumerate(boxes[:24]):
+            x0, y0, x1, y1 = b
+            m = 12
+            cx0, cy0, cx1, cy1 = max(0, x0 - m), max(0, y0 - m), min(w, x1 + m), min(h, y1 + m)
+            c_orig = orig.crop((cx0, cy0, cx1, cy1))
+            c_new = final_cmp.crop((cx0, cy0, cx1, cy1))
+            cw, ch = c_orig.size
+            max_cw = (sheet_w - pad * 5) // 4
+            zoom = min(3.0, max_cw / float(max(1, cw)), 260.0 / float(max(1, ch)))
+            zw, zh = max(48, int(round(cw * zoom))), max(28, int(round(ch * zoom)))
+            tag = label_list[idx].get("label_id", f"BOX{idx + 1:02d}") if idx < len(label_list) else f"BOX{idx + 1:02d}"
+            crop_items.append((f"{tag} {b}", c_orig.resize((zw, zh), resample=resamp), c_new.resize((zw, zh), resample=resamp)))
+    else:
+        # Full-canvas mode (e.g. G04-R02 full flowchart translation): slice into overlapping 2x2 or 3x2 tiles
+        cols = 3 if (w / float(max(1, h))) >= 1.7 else 2
+        rows_g = 2
+        ov = min(40, w // 12, h // 12)
+        if emit_tiles_dir is not None:
+            emit_tiles_dir.mkdir(parents=True, exist_ok=True)
+        t_idx = 0
+        for ry in range(rows_g):
+            ty0 = max(0, int(round(ry * h / float(rows_g))) - (ov if ry > 0 else 0))
+            ty1 = min(h, int(round((ry + 1) * h / float(rows_g))) + (ov if ry + 1 < rows_g else 0))
+            for rx in range(cols):
+                tx0 = max(0, int(round(rx * w / float(cols))) - (ov if rx > 0 else 0))
+                tx1 = min(w, int(round((rx + 1) * w / float(cols))) + (ov if rx + 1 < cols else 0))
+                t_idx += 1
+                c_orig = orig.crop((tx0, ty0, tx1, ty1))
+                c_new = final_cmp.crop((tx0, ty0, tx1, ty1))
+                # Write 100% native-resolution side-by-side tile PNG for crisp CJK/formula reading
+                if emit_tiles_dir is not None:
+                    tw, th = c_orig.size
+                    pair_im = Image.new("RGB", (tw * 2 + 12, th + 26), (245, 247, 250))
+                    pd = ImageDraw.Draw(pair_im)
+                    pd.text((6, 5), f"TILE{t_idx:02d} [{tx0},{ty0},{tx1},{ty1}] Original (left) -> Final (right)", fill=(15, 23, 42), font=font)
+                    pair_im.paste(c_orig, (4, 22))
+                    pair_im.paste(c_new, (tw + 8, 22))
+                    tf = emit_tiles_dir / f"tile_{t_idx:02d}.png"
+                    pair_im.save(tf)
+                    tile_files.append(f"{emit_tiles_dir.name}/{tf.name}")
+                cw, ch = c_orig.size
+                max_cw = (sheet_w - pad * 5) // 4
+                zoom = min(1.5, max_cw / float(max(1, cw)), 260.0 / float(max(1, ch)))
+                zw, zh = max(60, int(round(cw * zoom))), max(40, int(round(ch * zoom)))
+                crop_items.append((f"TILE{t_idx:02d} [{tx0},{ty0},{tx1},{ty1}]", c_orig.resize((zw, zh), resample=resamp), c_new.resize((zw, zh), resample=resamp)))
 
     rows_h = 0
     row_pairs: list[tuple[int, list[Any]]] = []
@@ -1522,7 +1990,14 @@ def render_audit_sheet(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(dest)
-    return {"audit_sheet": str(dest.name), "width": sheet_w, "height": sheet_h, "crops_rendered": len(crop_items)}
+    return {
+        "audit_sheet": str(dest.name),
+        "width": sheet_w,
+        "height": sheet_h,
+        "crops_rendered": 0 if tiles_mode else len(crop_items),
+        "tiles_rendered": len(crop_items) if tiles_mode else 0,
+        "tile_files": tile_files,
+    }
 
 
 def main() -> int:
@@ -1531,6 +2006,7 @@ def main() -> int:
         ap.add_argument(name, type=Path)
     ap.add_argument("--clean", type=Path, help="Optional clean background image matching source dimensions")
     ap.add_argument("--rules", type=Path, help="Optional font_rules.json path")
+    ap.add_argument("--terms", type=Path, help="Optional terms.json path for authorized Latin/keep_terms in zh mode")
     a = ap.parse_args()
     try:
         result = compose(
@@ -1539,6 +2015,7 @@ def main() -> int:
             a.destination,
             a.clean,
             read_json_strict(a.rules) if a.rules else {},
+            terms_path=a.terms,
         )
         write_json_lf(a.report, result)
         print("Typeset", len(result["regions"]), "region(s). Inspect the actual text before marking verified.")
