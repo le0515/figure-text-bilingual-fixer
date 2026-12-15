@@ -138,19 +138,15 @@ def clear_checkpoint_marker(work_dir: pathlib.Path) -> None:
 
 
 def extract_contract_schema(case_obj: dict[str, Any]) -> dict[str, Any]:
-    if isinstance(case_obj.get("output_contract"), list):
-        return {k: {} for k in case_obj["output_contract"] if isinstance(k, str)}
+    if isinstance(case_obj.get("output_contract"),list):
+        return {k:{} for k in case_obj["output_contract"] if isinstance(k,str)}
     if "case_id" in case_obj and not any(k in case_obj for k in SCHEMA_WRAPPER_KEYS):
         return {}
     cur: Any = case_obj
     for key in SCHEMA_WRAPPER_KEYS:
         if isinstance(cur, dict) and isinstance(cur.get(key), dict):
             cur = cur[key]
-    if not isinstance(cur, dict):
-        return {}
-    if isinstance(cur.get("required_fields"), list) and "properties" not in cur:
-        return {k: {} for k in cur["required_fields"] if isinstance(k, str)}
-    return cur
+    return cur if isinstance(cur, dict) else {}
 
 
 def parse_status_enum(contract: dict[str, Any]) -> list[str]:

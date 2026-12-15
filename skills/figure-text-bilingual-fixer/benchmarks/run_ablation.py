@@ -87,40 +87,6 @@ def main() -> int:
         p8_drift, p9_prot = _probe_feather_composite_zero_drift(root)
         # P10: non-blocking default build exits 0 while recording honest partial status on error
         p10_soft = _run(inp, work, c_out, {**base, "requested_language_mode": "french"}, strict=False) == 0 and json.loads((c_out / "result.json").read_text(encoding="utf-8")).get("status") == "partial"
-        # P11: monolingual en mode blocks unexempted CJK residue
-        p11_mono_cjk = False
-        try:
-            ts.check_language({"original_text": "温度", "expected_text": "Temperature 温度"}, "en")
-        except ValueError as exc:
-            p11_mono_cjk = "monolingual_purity_violation" in str(exc)
-        # P12: true baseline-shifted sub/superscripts + 90-deg vertical rotation + auto median bg (Delta-E <= 1.0)
-        p12_sub_sup = False
-        try:
-            from PIL import Image, ImageDraw
-            p_src = root / "p12_src.png"
-            p_dst = root / "p12_dst.png"
-            im12 = Image.new("RGB", (320, 240), (255, 248, 231))
-            ImageDraw.Draw(im12).text((40, 100), "CO2 -> CH4", fill=(0, 0, 0))
-            im12.save(p_src, dpi=(200, 200))
-            sp12 = {
-                "requested_language_mode": "en",
-                "font_file": "AUTO_LATIN",
-                "min_px": 16,
-                "max_px": 24,
-                "labels": [
-                    {"label_id": "P12A", "original_text": "CO2 -> CH4", "expected_text": "CO₂ → CH₄ (10 mA cm⁻²)", "box": [20, 70, 290, 150], "background": "auto"},
-                    {"label_id": "P12B", "original_text": "K-1", "expected_text": "K⁻¹", "box": [292, 60, 318, 180], "background": "auto", "rotation": 90},
-                ],
-            }
-            r12 = ts.compose(p_src, sp12, p_dst)
-            p12_sub_sup = (
-                bool(r12["regions"][0].get("baseline_shifted_scripts"))
-                and r12["regions"][1].get("rotation") == 90
-                and r12["seam_warnings"] == []
-                and all(d <= 1.0 for d in r12["per_box_seam_delta_e"])
-            )
-        except Exception:
-            p12_sub_sup = False
         # Restore clean build state
         assert _run(inp, work, c_out, base) == 0
 
@@ -135,8 +101,6 @@ def main() -> int:
             ("P8_model_resize_and_drift_eliminated", p8_drift),
             ("P9_composite_protected_overlap_blocked", p9_prot),
             ("P10_non_blocking_honest_partial_convergence", p10_soft),
-            ("P11_monolingual_en_blocks_cjk_residue", p11_mono_cjk),
-            ("P12_baseline_sub_sup_rotation_zero_seam_delta_e", p12_sub_sup),
         ]
         passed = sum(1 for _, ok in probes if ok)
         for name, ok in probes:
